@@ -13,11 +13,12 @@ import type { Db } from "../../db/index.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import { REVIEW_LENSES, type ReviewLens } from "../../prompts/tasks.ts";
 import { claudePromptOf } from "../../prompts/index.ts";
-import type { FailedEnd, KindModule, PassCall, PassContext, PassPlan, ReviewPasses, RunEnd, SessionInput, SessionReport } from "../contract.ts";
+import { GIVEN_BACK, type FailedEnd, type KindModule, type PassCall, type PassContext, type PassPlan, type ReviewPasses, type RunEnd, type SessionInput, type SessionReport } from "../contract.ts";
 import { turnText } from "../kinds/prompt-text.ts";
 import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { uncoveredOf } from "../kinds/review.ts";
+import { stopOf, uncoveredOf } from "../kinds/review.ts";
+import { findingClassOf } from "./blocking-ask.ts";
 import { diffIndex, splitDiff } from "./diff.ts";
 import { data, reviewBlock } from "./prompts.ts";
 import { reviewPlan, type ReviewPlan } from "./plan.ts";
@@ -269,7 +270,7 @@ export function candidatesOf(v: unknown): Candidate[] {
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
     const cls = o.class === null ? null : text(o.class, 40) || undefined;
     out.push({
-      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 2000) : "", ...(file && { file }), ...(file && line && { line }),
+      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 20_000) : "", ...(file && { file }), ...(file && line && { line }),
       ...(evidence && { evidence }), ...(trigger && { trigger }), ...(lens && { lens }), ...(typeof o.introduced === "boolean" && { introduced: o.introduced }), ...(cls !== undefined && { class: cls }),
       ...(o.minor === true && { minor: true as const }),
     });
@@ -345,16 +346,22 @@ export function mergeCandidates(lists: readonly (readonly Candidate[])[]): Merge
 
 export type Verdict = "confirmed" | "rejected" | "unsure";
 
+/** A candidate a pass classed as a regression. */
+const regressionClaim = (c: Candidate | undefined): boolean => typeof c?.class === "string" && findingClassOf(c.class) === "regression";
+
 /**
  * The integrator's report with its verdicts applied: a finding whose listed candidates were all rejected is dropped, one with no
  * confirmed candidate never blocks (class null), and a candidate it judged confirmed or unsure that no finding covers is added as
- * a finding that does not block, so a judged candidate is not lost. A candidate a finding cites without a verdict counts as
+ * a finding that does not block, so a judged candidate is not lost. What the integrator could not confirm may still be a
+ * regression: a finding with no confirmed candidate keeps any stop as `unsure`, and so does one that cites a candidate a pass classed
+ * as a regression; an added candidate so classed gets stop `unsure` too. A candidate a finding cites without a verdict counts as
  * unsure; one with neither a verdict nor a finding is not posted: it is returned in `unjudged`, for staff. Without the own pass,
  * a finding that names no listed candidate is dropped. A dropped finding leaves a null in its place, so the numbers the report's
  * commands use still point at the same findings.
  */
 export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Merged[], ownPass: boolean): { report: Record<string, unknown>; rejected: number; unsure: number; unjudged: Merged[] } {
   const ids = new Set(listed.map((c) => c.id));
+  const byId = new Map(listed.map((c) => [c.id, c] as const));
   const verdicts = new Map<string, Verdict>();
   for (const x of Array.isArray(raw.verdicts) ? raw.verdicts : []) {
     const o = obj(x);
@@ -375,13 +382,17 @@ export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Mer
     for (const id of cited) covered.add(id);
     const vs = cited.map(of);
     if (vs.every((v) => v === "rejected")) findings.push(null);
-    else findings.push(vs.includes("confirmed") ? f : { ...o, class: null, blocking: false });
+    else if (vs.includes("confirmed")) findings.push(f);
+    else {
+      const unsure = stopOf(o?.stop) !== undefined || cited.some((id) => regressionClaim(byId.get(id)));
+      findings.push({ ...o, class: null, blocking: false, ...(unsure && { stop: "unsure" }) });
+    }
   }
   const unjudged: Merged[] = [];
   for (const c of listed) {
     if (covered.has(c.id) || of(c.id) === "rejected") continue;
     if (!verdicts.has(c.id)) unjudged.push(c);
-    else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }) });
+    else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }), ...(regressionClaim(c) && { stop: "unsure" }) });
   }
   const count = (v: Verdict): number => [...verdicts.values()].filter((x) => x === v).length;
   return { report: { ...raw, findings }, rejected: count("rejected"), unsure: count("unsure") + listed.filter((c) => covered.has(c.id) && !verdicts.has(c.id)).length, unjudged };
@@ -438,11 +449,12 @@ const NO_PASS_WHY_MAX = 1500;
 /** The candidates the integrator gets beyond LISTED_MAX for each area past the first, up to LISTED_SPLIT_MAX. */
 export const LISTED_AREA_MORE = 15, LISTED_SPLIT_MAX = 90;
 /**
- * The harness turns the integrator's call may take: TURN_CALL's for its own review, and INTEGRATOR_TURNS_PER more for each
- * candidate it checks (open the cited code, read what it depends on).
+ * The harness turns the integrator's call may take: TURN_CALL's when it reviews the change itself, INTEGRATOR_CHECK_TURNS when it
+ * only checks the candidates (read the diff, write the report), and INTEGRATOR_TURNS_PER more for each candidate it checks (open
+ * the cited code, read what it depends on). Without the own pass and with no candidate left, the call only writes a summary.
  */
-export const INTEGRATOR_TURNS_PER = 2;
-export const integratorTurns = (candidates: number): number => TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * candidates;
+export const INTEGRATOR_CHECK_TURNS = 40, INTEGRATOR_TURNS_PER = 2;
+export const integratorTurns = (candidates: number, ownPass: boolean): number => (ownPass ? TURN_CALL.maxTurns : INTEGRATOR_CHECK_TURNS) + INTEGRATOR_TURNS_PER * candidates;
 const listedMax = (plan: ReviewPlan | undefined): number => Math.min(LISTED_SPLIT_MAX, LISTED_MAX + LISTED_AREA_MORE * Math.max(0, (plan?.areas.length ?? 1) - 1));
 
 /** The passes the time bound cut, for the integrator: their lenses, with their areas in a split change. Empty when none was cut. */
@@ -519,7 +531,8 @@ type PassDone = { call: PassCall; got?: Candidate[]; cleared?: Cleared[]; unread
  * in turn, of `clearedTotal` given; a state saved before it was kept has none), the calls so far and the files each reporting pass did not read, with its area in a large change,
  * and under the minor floor the candidates it dropped (`floored`, with their titles and places in `flooredList`).
  * A try a restart cut off or a run going on from a stop rebuilds the plan from it: passes not done run (or take back their calls),
- * and with `merged` the integrator goes on with the same candidates.
+ * and with `merged` the integrator goes on with the same candidates. A fresh try after an infrastructure end rebuilds it from
+ * what carriedReview keeps.
  */
 type SavedReview = {
   run: Omit<RunSpec, "files" | "passes">; done: Record<string, PassDone>;
@@ -528,9 +541,22 @@ type SavedReview = {
 const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as SavedReview).run) ? v as SavedReview : null);
 
 /**
+ * What a fresh try after an infrastructure end goes on from (KindModule.carryPasses): the merged candidates of specialist passes,
+ * or else the passes that reported, so one that was stopped, gave no report or failed is asked again. Null when the state holds
+ * neither: the try reads review_variant again.
+ */
+export function carriedReview(v: unknown): SavedReview | null {
+  const s = savedReview(v);
+  if (!s) return null;
+  if (s.merged) return s.merged.calls.some((c) => c.step === "specialist") ? s : null;
+  const done = Object.fromEntries(Object.entries(s.done).filter(([, d]) => d.got));
+  return Object.keys(done).length ? { ...s, done } : null;
+}
+
+/**
  * A full review's passes under the variant review_variant names, with `base` the review kind whose end reads the integrator's
- * report, or as the run's record (`c.saved`) has them. Null for another scope or the baseline; an end for a value that names no
- * variant or asks for tools not built.
+ * report, or as the run's record (`c.saved`) has them. Null for another scope or the baseline; an end for a variant that asks
+ * for tools not built. A value that names no variant (a typo, bad JSON) is logged and the review runs `auto` instead.
  */
 export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bounds: PassBounds = PASS_BOUNDS): Promise<PassPlan | null> {
   if (c.task.scope !== "full") return null;
@@ -544,8 +570,14 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
   }
   else {
     const cfg = await readConfig(db, [SETTINGS.reviewVariant.name]);
-    const v = variantOf(cfg.reviewVariant);
-    if ("error" in v) return { end: failed(v.error) };
+    let v = variantOf(cfg.reviewVariant);
+    if ("error" in v) {
+      // A typo in the setting would otherwise fail every full review; the record then names auto, which is what runs.
+      const why = v.error.startsWith("review_variant") ? v.error : `review_variant: ${v.error}`;
+      console.error(`${why}; the full review runs the auto plan instead`);
+      v = variantOf("auto");
+      if ("error" in v) return { end: failed(v.error) };
+    }
     const spec = runSpecOf(v, c.input);
     if (!spec) return null;
     run = spec;
@@ -659,10 +691,15 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     } else for (const n of specs.keys()) done.push(await kept(n));
     // A pass that returned no report (its call failed, it was stopped, or it gave none) failed: the review goes on with the others
     // unless most of the passes that ended failed, and the files of an area none of whose passes reported stay uncovered. A pass
-    // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass.
+    // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass. When every
+    // pass ended only because its call was given back (none cut at the bound), the review's end keeps the GIVEN_BACK prefix, so
+    // it is bound again at once and not counted as an infra failure (src/task/retry.ts), as each pass's own end would be.
     if (done.length && !done.some((d) => d.got)) {
       const reasons = done.map((d, n) => `pass ${n + 1}${d.call.lens ? ` (${d.call.lens}${d.call.area !== undefined ? `, area ${d.call.area}` : ""})` : ""}: ${d.call.stopped ? `stopped (${d.call.stopped})` : d.call.error ?? "no report"}`);
       const lateOnes = done.filter((d) => d.late).length;
+      if (lateOnes === 0 && done.every((d) => d.failure?.layer === "runner" && d.failure.message.startsWith(GIVEN_BACK))) {
+        throw new InfraError("runner", `${GIVEN_BACK} none of the ${done.length} specialist passes returned a report: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
+      }
       // A pass that ended on its own keeps its failure layer (the infrastructure wait reads it); a cut pass has none.
       const layer = done.find((d) => d.failure)?.failure?.layer ?? "call";
       throw new InfraError(layer, `none of the ${done.length} specialist passes returned a report${lateOnes ? ` (${lateOnes} cut at the time limit)` : ""}: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
@@ -700,7 +737,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
   const cover: AreaCover[] = areas.map((a) => ({ files: a.files, unread: unread.filter((u) => u.area === a.n).map((u) => u.files) }));
   const ownPass = conf.integrator.ownPass;
   const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length - calls.filter((x) => x.late).length, ownPass, run.plan?.areas ?? [], calls.filter((x) => x.late), cleared, clearedCut, floored ?? 0) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
-  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
+  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length, ownPass) };
   let verdicts = { rejected: 0, unsure: 0 };
   let unjudged: Merged[] = [];
   const passes = (): ReviewPasses => ({
